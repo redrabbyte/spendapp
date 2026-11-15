@@ -150,10 +150,16 @@ export async function syncNow(): Promise<void> {
     });
 
     // Resolve acked mutations; a rejected one is dropped (it must never
-    // wedge the queue) — the pull below restores the server's truth.
+    // wedge the queue), and what it wrote locally is undone below.
     const bySeq = new Map(outbox.map((o) => [o.mutation.id, o.seq!]));
+    const byId = new Map(outbox.map((o) => [o.mutation.id, o.mutation]));
+    const refused: Mutation[] = [];
     for (const r of res.results) {
-      if (r.status === 'rejected') console.warn('mutation rejected:', r.reason);
+      if (r.status === 'rejected') {
+        console.warn('mutation rejected:', r.reason);
+        const m = byId.get(r.id);
+        if (m) refused.push(m);
+      }
       const seq = bySeq.get(r.id);
       if (seq !== undefined) await localDb.outbox.delete(seq);
     }
@@ -177,10 +183,14 @@ export async function syncNow(): Promise<void> {
       // comment.create writes an activity row, which is applied unconditionally
     }
 
+    // A refused write leaves the mirror holding something the server does not
+    // have. Its optimistic row goes, and the group is pulled again from the
+    // start, which brings back whatever the server does hold for it.
+    let rewound = await undoRefused(refused, remaining);
+
     // Keys first, then decrypt: both are WebCrypto and neither can happen
     // inside a Dexie transaction, which does not survive awaiting a foreign
     // promise. Rows that will not open are dropped rather than stored blank.
-    let rewound = false;
     for (const [groupId, ch] of Object.entries(res.changes)) {
       // Grants before rows, for the same reason keys go before rows: an entry
       // must never arrive ahead of the thing that opens it (design §4.8).
@@ -746,6 +756,98 @@ async function freshenQueuedEpochs(outbox: OutboxItem[]): Promise<void> {
     });
     item.mutation = next; // the batch about to be sent, not the one we read
   }
+}
+
+type MirrorRow =
+  | { table: 'expenses' | 'payments' | 'attachments' | 'activity'; id: string }
+  | { table: 'members'; id: [string, string] };
+
+/** The mirror row a mutation wrote optimistically, if it wrote one. */
+function mirrorRowOf(m: Mutation): MirrorRow | null {
+  switch (m.type) {
+    case 'expense.upsert':
+    case 'expense.restore':
+      return { table: 'expenses', id: m.data.id };
+    case 'expense.delete':
+      return { table: 'expenses', id: m.data.expenseId };
+    case 'payment.upsert':
+    case 'payment.restore':
+      return { table: 'payments', id: m.data.id };
+    case 'payment.delete':
+      return { table: 'payments', id: m.data.paymentId };
+    case 'attachment.upsert':
+    case 'attachment.restore':
+      return { table: 'attachments', id: m.data.id };
+    case 'attachment.delete':
+      return { table: 'attachments', id: m.data.attachmentId };
+    case 'comment.create':
+      return { table: 'activity', id: m.data.id };
+    case 'member.add':
+      return { table: 'members', id: [m.data.groupId, m.data.id] };
+    // A refused group never reaches the pull, so the prune drops it; imports
+    // write nothing to the mirror of their own.
+    default:
+      return null;
+  }
+}
+
+/**
+ * Undo, in the mirror, what refused mutations wrote there. Returns whether any
+ * group's cursor was rewound.
+ *
+ * A refusal means somebody else's write got there first — a delete, most
+ * often. "The next pull restores the server's truth" is not enough on its
+ * own: the row the server holds may be *behind* the cursor already, because a
+ * pull that ran while this write was still queued held the server's version
+ * back (pending writes keep their optimistic state) and then moved the cursor
+ * past it anyway. That is every first sync after being offline, which pulls
+ * before it pushes. Nothing would ever send that row again, and the device
+ * would go on showing its own version of something nobody else has.
+ *
+ * So the optimistic row is dropped and the group is pulled from the start. A
+ * row the server never had (a comment, a photo) stays gone; one it does have
+ * comes back as the server holds it. Refusals are rare, so a full re-pull of
+ * one group is a fair price for being right.
+ *
+ * An entity with another write still queued keeps its row: that write will
+ * either land, or be refused and come through here itself.
+ */
+async function undoRefused(refused: Mutation[], remaining: OutboxItem[]): Promise<boolean> {
+  const key = (t: MirrorRow) => `${t.table}:${String(t.id)}`;
+  const stillQueued = new Set(
+    remaining.map((o) => mirrorRowOf(o.mutation)).filter((t) => t !== null).map(key),
+  );
+
+  const groups = new Set<string>();
+  await localDb.transaction(
+    'rw',
+    [
+      localDb.expenses,
+      localDb.payments,
+      localDb.attachments,
+      localDb.blobs,
+      localDb.activity,
+      localDb.members,
+      localDb.cursors,
+    ],
+    async () => {
+      for (const m of refused) {
+        const target = mirrorRowOf(m);
+        if (!target) continue;
+        groups.add(m.groupId);
+        if (stillQueued.has(key(target))) continue;
+        if (target.table === 'members') {
+          await localDb.members.delete(target.id);
+        } else {
+          await localDb[target.table].delete(target.id);
+          // Bytes that will now never have a row to go up under.
+          if (target.table === 'attachments') await localDb.blobs.delete(target.id);
+        }
+      }
+      for (const groupId of groups) await localDb.cursors.put({ groupId, version: 0 });
+    },
+  );
+  return groups.size > 0;
 }
 
 /** Names this device has offered the server this session, by group and epoch, so an answer is not asked for again every six seconds. */

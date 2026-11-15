@@ -36,6 +36,7 @@ import {
   type PaymentWire,
   type MemberDto,
   type Mutation,
+  type MutationResult,
 } from '@spendapp/shared';
 import { z } from 'zod';
 
@@ -216,6 +217,8 @@ export interface ApiState {
   /** Endpoints the client subscribed and unsubscribed, in order. */
   pushSubscribed: string[];
   pushUnsubscribed: string[];
+  /** Every API request fails as if the device had no connection. */
+  networkDown: boolean;
   /** Bodies rejected by schema validation — a non-empty list is a failure. */
   rejected: { url: string; error: string }[];
 }
@@ -257,6 +260,7 @@ export function createState(overrides: Partial<ApiState> = {}): ApiState {
     vapidPublicKey: null,
     pushSubscribed: [],
     pushUnsubscribed: [],
+    networkDown: false,
     rejected: [],
     ...overrides,
   };
@@ -606,6 +610,26 @@ async function changesFor(state: ApiState, cursors: Record<string, number> = {})
   return changes;
 }
 
+/**
+ * Why the server would refuse this mutation, or null if it would apply it.
+ *
+ * Only the refusals that depend on the server's own state — the ones a client
+ * cannot rule out before sending, because they come from somebody else's write
+ * it has not seen yet.
+ */
+function refusalFor(state: ApiState, m: Mutation): string | null {
+  const expense = (id: string) => (state.expenses.get(m.groupId) ?? []).find((e) => e.id === id);
+  // Comments, like the real handler, only hang off an expense that still exists.
+  if (m.type === 'comment.create' && expense(m.data.expenseId)?.deletedAt) return 'expense not found in this group';
+  // Deletes win against an edit that arrives after them.
+  if (m.type === 'expense.upsert' && expense(m.data.id)?.deletedAt) return 'expense was deleted';
+  if (m.type === 'payment.upsert') {
+    const payment = (state.payments.get(m.groupId) ?? []).find((p) => p.id === m.data.id);
+    if (payment?.deletedAt) return 'payment was deleted';
+  }
+  return null;
+}
+
 export async function installApi(context: BrowserContext, state: ApiState): Promise<void> {
   const json = (route: Route, body: unknown, status = 200): Promise<void> =>
     route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
@@ -619,6 +643,10 @@ export async function installApi(context: BrowserContext, state: ApiState): Prom
     const url = new URL(req.url());
     const path = url.pathname;
     const method = req.method();
+    // `context.setOffline` does not stop a routed request — the handler below
+    // answers it regardless — so a spec that needs the app to *see* the
+    // network go down says so here.
+    if (state.networkDown) return route.abort('internetdisconnected');
     const body = (): unknown => {
       const data = req.postData();
       return data ? (JSON.parse(data) as unknown) : {};
@@ -1266,8 +1294,16 @@ export async function installApi(context: BrowserContext, state: ApiState): Prom
       const data = check(syncRequestSchema, body());
       if (!data) return;
       state.mutations.push(...data.mutations);
+      const results: MutationResult[] = [];
       // Mirror the server: import bookkeeping becomes an activity row.
       for (const m of data.mutations) {
+        // The refusals a real server makes on its own state, so a spec can
+        // reach the path a device takes when one of its writes loses.
+        const refused = refusalFor(state, m);
+        if (refused) {
+          results.push({ id: m.id, status: 'rejected', reason: refused });
+          continue;
+        }
         // Groups and placeholders are mutations now (design §3.6), so the mock
         // has to create them here or the client's local copy would be pruned
         // as "a group you are no longer in" on the very next pull.
@@ -1414,10 +1450,11 @@ export async function installApi(context: BrowserContext, state: ApiState): Prom
             createdAt: new Date().toISOString(),
           });
         }
+        results.push({ id: m.id, status: 'applied' });
       }
       return json(route, {
         protocol: SYNC_PROTOCOL,
-        results: data.mutations.map((m) => ({ id: m.id, status: 'applied' as const })),
+        results,
         changes: await changesFor(state, data.cursors),
       });
     }
