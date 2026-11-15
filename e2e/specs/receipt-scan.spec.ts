@@ -51,7 +51,11 @@ async function stubScanner(page: import('@playwright/test').Page, raw: string | 
   }, raw);
 }
 
-async function openGroup(page: import('@playwright/test').Page, api: Parameters<typeof seedGroup>[0]) {
+async function openGroup(
+  page: import('@playwright/test').Page,
+  api: Parameters<typeof seedGroup>[0],
+  optIn = true,
+) {
   seedGroup(api, GROUP, 'Trip', [
     { userId: ME.id, displayName: ME.displayName, isPlaceholder: false, role: 'admin' },
   ]);
@@ -59,12 +63,28 @@ async function openGroup(page: import('@playwright/test').Page, api: Parameters<
   // somewhere to show up.
   api.groups.get(GROUP)!.defaultCurrency = 'CHF';
   await seedGroupKey(api, GROUP);
+  if (optIn) {
+    // Hidden from everybody by default (experiments.ts); a device can opt in.
+    await page.addInitScript(() => localStorage.setItem('experiments', JSON.stringify({ receiptScan: 'on' })));
+  }
   await signIn(page);
   await page.goto(`/g/${GROUP}`);
   await expect(page.getByPlaceholder('What was it?')).toBeVisible({ timeout: 15_000 });
   // The form starts folded to its first line; the scan button is further down.
   await page.getByRole('button', { name: 'Show', exact: true }).click();
 }
+
+test('the scanner is not offered unless this device opted in', async ({ page, api }) => {
+  await stubScanner(page, AUSTRIAN);
+  await openGroup(page, api, false);
+  const amount = page.getByPlaceholder('0.00');
+  await expect(amount).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Scan/ })).toHaveCount(0);
+  // Without it the amount and the unit still end flush with the line.
+  const row = (await amount.locator('..').boundingBox())!;
+  const unit = (await page.getByRole('combobox').filter({ hasText: 'EUR' }).boundingBox())!;
+  expect(Math.round(unit.x + unit.width)).toBe(Math.round(row.x + row.width));
+});
 
 test('a scanned receipt fills in the total, the date and the currency', async ({ page, api }) => {
   await stubScanner(page, AUSTRIAN);

@@ -19,6 +19,7 @@ import type { FxCacheRow } from '../db';
 import { getRates, suggestRate } from '../fx';
 import { hasUsableTotal, type FiscalReceipt } from '../receiptCode';
 import { ReceiptScan } from './ReceiptScan';
+import { receiptScanEnabled } from '../experiments';
 import { upsertExpenseLocal } from '../sync';
 import { exactPlan } from '../exactSplit';
 import { percentPlan } from '../percentSplit';
@@ -593,8 +594,9 @@ export function ExpenseEditor({ group, members, meId, existing, onDone, collapsi
             {/* Beside the currency, since a scan sets both it and the amount.
                 Not offered while editing: the receipt that produced an existing
                 entry is not the one in your hand, and overwriting a saved total
-                from a scan is a surprise nobody asked for. */}
-            {!existing && <ReceiptScan onRead={applyReceipt} />}
+                from a scan is a surprise nobody asked for. Hidden for now
+                (see experiments.ts); the amount takes the whole line instead. */}
+            {!existing && receiptScanEnabled() && <ReceiptScan onRead={applyReceipt} />}
           </div>
 
           {currency !== def && (
