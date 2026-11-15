@@ -61,6 +61,10 @@ export const de: Catalogue = {
   'logout.notClearedWhy':
     'Deine Schlüssel und deine Kopie der Abrechnung konnten nicht gelöscht werden — meist, weil ein anderer Tab dieser App sie noch geöffnet hat und auch der Server nicht erreichbar war. Schließe andere Tabs und versuch es erneut, oder lösche die Daten dieser Seite in den Browsereinstellungen.',
   'logout.tryAgain': 'Erneut versuchen',
+  'logout.confirmUnsynced': {
+    one: '{count} Änderung auf diesem Gerät ist noch nicht synchronisiert. Abmelden löscht sie endgültig. Trotzdem abmelden?',
+    other: '{count} Änderungen auf diesem Gerät sind noch nicht synchronisiert. Abmelden löscht sie endgültig. Trotzdem abmelden?',
+  },
 
   'invitePage.noToken': 'Dieser Einladungslink ist unvollständig. Frag die Person, die ihn geschickt hat, nach dem vollständigen oder einem neuen Link.',
   'invitePage.unnamedGroup': 'eine Gruppe',

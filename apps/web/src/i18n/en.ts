@@ -64,6 +64,10 @@ export const en = {
   'logout.notClearedWhy':
     'Your keys and your copy of the ledger could not be deleted — usually because another tab of this app still has it open, and the server could not be reached to clear it either. Close any other tabs and try again, or clear this site’s data in your browser settings.',
   'logout.tryAgain': 'Try again',
+  'logout.confirmUnsynced': {
+    one: '{count} change on this device has not been synced yet. Logging out deletes it for good. Log out anyway?',
+    other: '{count} changes on this device have not been synced yet. Logging out deletes them for good. Log out anyway?',
+  },
 
   'invitePage.noToken': 'This invite link is incomplete. Ask whoever sent it for the full link, or for a new one.',
   // A link from before the name travelled in it: the server cannot say the name.

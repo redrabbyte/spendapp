@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import { api, ApiError } from './api';
-import { wipeLocalDb } from './db';
+import { localDb, wipeLocalDb } from './db';
 import { useT } from './i18n/useT';
 import { forgetKeys } from './keys';
 import { disablePush } from './push';
@@ -160,8 +160,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const OFFLINE_WIPE_BUDGET_MS = 8_000;
   const after = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  const logout = useCallback(async () => {
-    // Before the first await, so the cover is painted while the work below
+  const t = useT();
+
+  const logout = useCallback(async (opts: { confirmed?: boolean } = {}) => {
+    /**
+     * Logging out wipes the device, and the outbox with it — which is the only
+     * copy of anything written offline and not yet synced. That used to go
+     * without a word. Asked first now, and only when there is something to
+     * lose; the retry after a failed wipe has already been through this.
+     */
+    if (!opts.confirmed) {
+      const unsynced = await localDb.outbox.count().catch(() => 0);
+      if (unsynced > 0 && !window.confirm(t('logout.confirmUnsynced', { count: unsynced }))) return;
+    }
+    // Before the next await, so the cover is painted while the work below
     // runs rather than after it.
     setLoggingOut(true);
     setWipeFailed(false);
@@ -235,7 +247,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // front of the device can act on it.
       setWipeFailed(true);
     }
-  }, [setUser]);
+  }, [setUser, t]);
 
   return (
     <AuthContext.Provider value={{ user, loading, setUser, logout }}>
@@ -243,7 +255,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       {/* Outside the router, so it covers every screen logout can be pressed
           from — the header, the unlock prompt and the policy gate alike. */}
       {loggingOut && <LoggingOut />}
-      {wipeFailed && <WipeFailed onRetry={() => void logout()} />}
+      {wipeFailed && <WipeFailed onRetry={() => void logout({ confirmed: true })} />}
     </AuthContext.Provider>
   );
 }
