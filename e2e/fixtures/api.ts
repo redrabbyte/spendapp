@@ -621,13 +621,22 @@ function refusalFor(state: ApiState, m: Mutation): string | null {
   const expense = (id: string) => (state.expenses.get(m.groupId) ?? []).find((e) => e.id === id);
   // Comments, like the real handler, only hang off an expense that still exists.
   if (m.type === 'comment.create' && expense(m.data.expenseId)?.deletedAt) return 'expense not found in this group';
-  // Deletes win against an edit that arrives after them.
-  if (m.type === 'expense.upsert' && expense(m.data.id)?.deletedAt) return 'expense was deleted';
-  if (m.type === 'payment.upsert') {
-    const payment = (state.payments.get(m.groupId) ?? []).find((p) => p.id === m.data.id);
-    if (payment?.deletedAt) return 'payment was deleted';
-  }
+  // An edit or a photo arriving after a delete is not refused: see `recordBeforeDelete`.
   return null;
+}
+
+/**
+ * The server's `recordBeforeDelete`: a write that landed on a deleted entry
+ * was logged just now, so the delete's log row moves after it. Returns the
+ * version it moved to.
+ */
+function moveDeleteAfter(state: ApiState, groupId: string, kind: 'expense' | 'payment', entityId: string): number {
+  const version = bump(state, groupId);
+  const deletion = state.activity
+    .filter((a) => a.groupId === groupId && a.entityId === entityId && a.type === `${kind}.deleted`)
+    .sort((a, b) => b.version - a.version)[0];
+  if (deletion) deletion.version = version;
+  return version;
 }
 
 export async function installApi(context: BrowserContext, state: ApiState): Promise<void> {
@@ -1368,6 +1377,18 @@ export async function installApi(context: BrowserContext, state: ApiState): Prom
             createdAt: new Date().toISOString(),
           });
         }
+        // Deletes win, so the row stays deleted — holding the late edit, which
+        // the activity row above logged ahead of the delete.
+        if (m.type === 'expense.upsert' || m.type === 'payment.upsert') {
+          const kind = m.type === 'expense.upsert' ? 'expense' : 'payment';
+          const list = kind === 'expense' ? state.expenses.get(m.groupId) : state.payments.get(m.groupId);
+          const row = list?.find((r) => r.id === m.data.id);
+          if (row?.deletedAt) {
+            const { keyEpoch, iv, ct, keyIv, keyCt } = m.data;
+            Object.assign(row, { keyEpoch, iv, ct, keyIv, keyCt });
+            row.version = moveDeleteAfter(state, m.groupId, kind, row.id);
+          }
+        }
         if (m.type === 'expense.delete' || m.type === 'payment.delete') {
           const kind = m.type.startsWith('expense') ? 'expense' : 'payment';
           const entityId = m.type === 'expense.delete' ? m.data.expenseId : m.data.paymentId;
@@ -1418,6 +1439,9 @@ export async function installApi(context: BrowserContext, state: ApiState): Prom
             payload: { expenseId: m.data.expenseId },
             createdAt: new Date().toISOString(),
           });
+          // A photo for an expense deleted meanwhile is attached ahead of the delete.
+          const expense = (state.expenses.get(m.groupId) ?? []).find((e) => e.id === m.data.expenseId);
+          if (expense?.deletedAt) moveDeleteAfter(state, m.groupId, 'expense', expense.id);
         }
         if (m.type === 'import.record') {
           state.activity.push({

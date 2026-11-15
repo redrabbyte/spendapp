@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm';
 import { type SealedEntity, type SealedSnapshot } from '@spendapp/shared';
 import { db, schema } from '../db/index.js';
 import type { ApplyResult } from './expenses.js';
-import { bumpGroupVersion, isMember, logActivity } from './groups.js';
+import { bumpGroupVersion, isMember, logActivity, recordBeforeDelete } from './groups.js';
 import { notifyGroup } from './notify.js';
 
 /**
@@ -24,6 +24,17 @@ export async function applyPaymentUpsert(
 
   const now = new Date();
   let failure: ApplyResult | null = null;
+  let afterDelete = false;
+  const payload = input.snapshot
+    ? { keyEpoch: input.keyEpoch, iv: input.snapshot.iv, ct: input.snapshot.ct }
+    : { keyEpoch: input.keyEpoch };
+  const content = {
+    keyEpoch: input.keyEpoch,
+    iv: input.iv,
+    ct: input.ct,
+    keyIv: input.keyIv,
+    keyCt: input.keyCt,
+  };
   await db.transaction(async (tx) => {
     const existingRows = await tx
       .select({ groupId: schema.payments.groupId, deletedAt: schema.payments.deletedAt })
@@ -36,18 +47,32 @@ export async function applyPaymentUpsert(
       return;
     }
     if (existing?.deletedAt && !opts.revive) {
-      failure = { ok: false, status: 409, reason: 'payment was deleted' }; // deletes win
+      // Deletes win, and the edit goes into the history ahead of the delete —
+      // the same as an expense (see `recordBeforeDelete`).
+      afterDelete = true;
+      const version = await recordBeforeDelete(tx, input.groupId, 'payment', input.id, (at) =>
+        logActivity(tx, {
+          groupId: input.groupId,
+          ...at,
+          actorId: userId,
+          type: 'payment.updated',
+          entityType: 'payment',
+          entityId: input.id,
+          id: input.snapshot?.activityId,
+          payload,
+        }),
+      );
+      await tx.update(schema.payments).set({ ...content, version }).where(eq(schema.payments.id, input.id));
+      if (mutationId) {
+        await tx.insert(schema.processedMutations).values({ mutationId, userId, createdAt: now });
+      }
       return;
     }
 
     const version = await bumpGroupVersion(tx, input.groupId);
     const row = {
       groupId: input.groupId,
-      keyEpoch: input.keyEpoch,
-      iv: input.iv,
-      ct: input.ct,
-      keyIv: input.keyIv,
-      keyCt: input.keyCt,
+      ...content,
       updatedAt: now,
       version,
       deletedAt: null,
@@ -65,15 +90,13 @@ export async function applyPaymentUpsert(
       entityType: 'payment',
       entityId: input.id,
       id: input.snapshot?.activityId,
-      payload: input.snapshot
-        ? { keyEpoch: input.keyEpoch, iv: input.snapshot.iv, ct: input.snapshot.ct }
-        : { keyEpoch: input.keyEpoch },
+      payload,
     });
     if (mutationId) {
       await tx.insert(schema.processedMutations).values({ mutationId, userId, createdAt: now });
     }
   });
-  if (!failure) {
+  if (!failure && !afterDelete) {
     // Generic: the amount is the thing being hidden (design §3.3). Who the
     // payment is between is hidden too, and is exactly what decides whether
     // this matters to a given member — so the id goes along for the device to

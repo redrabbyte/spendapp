@@ -29,6 +29,8 @@ notifications, and a full audit trail with revert.
 - **Offline-first** — the UI reads only a local IndexedDB mirror; edits queue
   in an outbox and sync via one `/api/sync` round-trip (client-generated
   ids, idempotent mutations, LWW with full audit trail). Photos queue too.
+  See "When two devices disagree" below for what happens to conflicting
+  offline edits.
 - **Settle up** — per-currency greedy debt simplification (≤ n−1 transfers),
   one-click payment recording.
 - **History** — per-group activity feed with revert-to-any-version for
@@ -89,6 +91,38 @@ Optional integrations (see `apps/server/.env.example`):
 
 - **Push**: `npx web-push generate-vapid-keys` → `VAPID_*` vars.
 - **FX rates**: automatic (key-free ECB via frankfurter.dev), cached daily.
+
+## When two devices disagree
+
+Every device keeps working offline and reconciles when it next syncs. The
+server cannot read an entry, so it cannot merge two versions of one field by
+field; the rules are per entry, and none of them loses a version for good —
+every write is kept, sealed, in the entry's history.
+
+- **New things never conflict.** Expenses, payments, photos, comments and
+  people added on different devices all arrive side by side: ids are minted on
+  the device, so two offline additions cannot collide.
+- **Two edits of the same entry: the last to reach the server wins**, whole —
+  not the last one *made*. The other is still in the entry's history and can
+  be gone back to from there. A photo is its own row rather than part of the
+  entry, so a photo and an edit to the same expense both survive, in either
+  order.
+- **An edit against a delete: the delete wins.** If the delete reaches the
+  server first, the entry stays deleted when the edit arrives — but the edit is
+  not thrown away. It goes into the history *ahead of* the delete, exactly as
+  if it had arrived in time, and every member's device is sent both again,
+  the one that deleted it included. Undeleting the entry brings back the edited
+  version. A photo added to an expense deleted meanwhile is handled the same
+  way: attached ahead of the delete, and back with the expense if it is
+  undeleted. (If the edit reaches the server first, it is simply an earlier
+  version of an entry that was then deleted.)
+- **A comment on an expense deleted meanwhile is refused**, and disappears
+  from the device that wrote it.
+- **Whatever the server refuses, the device that wrote it lets go of.** Its
+  local copy is dropped and the group re-read from the server, so no device
+  goes on showing an entry — or a balance — that nobody else has.
+- **Logging out with changes not yet synced** asks first: logging out wipes
+  the device, and the queue of unsent changes goes with it.
 
 ## Encryption
 

@@ -102,7 +102,8 @@ export const mutationSchema = z.discriminatedUnion('type', [
     data: z.object({ expenseId: uuid }),
   }),
   // Revert past a delete: an explicit, aware restore — exempt from the
-  // deletes-win rule that drops unaware concurrent edits (design §11).
+  // deletes-win rule. An ordinary upsert landing on a deleted entry leaves it
+  // deleted, its version logged ahead of the delete (design §11).
   z.object({ ...envelope, type: z.literal('expense.restore'), groupId: uuid, data: sealedWithSnapshot }),
   z.object({ ...envelope, type: z.literal('payment.upsert'), groupId: uuid, data: sealedWithSnapshot }),
   // Revert past a delete, as expenses have. Without it a deleted payment could

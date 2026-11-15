@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { type SealedEntity, type SealedSnapshot } from '@spendapp/shared';
 import { db, schema } from '../db/index.js';
-import { bumpGroupVersion, isMember, logActivity } from './groups.js';
+import { bumpGroupVersion, isMember, logActivity, recordBeforeDelete } from './groups.js';
 import { notifyGroup } from './notify.js';
 
 export type ApplyResult = { ok: true } | { ok: false; status: number; reason: string };
@@ -27,6 +27,21 @@ export async function applyExpenseUpsert(
 
   const now = new Date();
   let failure: ApplyResult | null = null;
+  let afterDelete = false;
+  // The snapshot of this version, sealed by the author under the group key
+  // (design §11). Storing it plainly is what the whole exercise avoids;
+  // storing it sealed is what keeps "revert to this version" working, and
+  // the server can read neither this nor the expense it describes.
+  const payload = input.snapshot
+    ? { keyEpoch: input.keyEpoch, iv: input.snapshot.iv, ct: input.snapshot.ct }
+    : { keyEpoch: input.keyEpoch };
+  const content = {
+    keyEpoch: input.keyEpoch,
+    iv: input.iv,
+    ct: input.ct,
+    keyIv: input.keyIv,
+    keyCt: input.keyCt,
+  };
   await db.transaction(async (tx) => {
     const existingRows = await tx
       .select({ groupId: schema.expenses.groupId, deletedAt: schema.expenses.deletedAt })
@@ -39,18 +54,34 @@ export async function applyExpenseUpsert(
       return;
     }
     if (existing?.deletedAt && !opts.revive) {
-      failure = { ok: false, status: 409, reason: 'expense was deleted' }; // deletes win
+      // Deletes win: the entry stays deleted. But the edit is kept, in the
+      // history ahead of the delete, so undoing the delete brings it back.
+      afterDelete = true;
+      const version = await recordBeforeDelete(tx, input.groupId, 'expense', input.id, (at) =>
+        logActivity(tx, {
+          groupId: input.groupId,
+          ...at,
+          actorId: userId,
+          type: 'expense.updated',
+          entityType: 'expense',
+          entityId: input.id,
+          id: input.snapshot?.activityId,
+          payload,
+        }),
+      );
+      // The content, not who or when: the last thing that happened to this
+      // row is still the delete.
+      await tx.update(schema.expenses).set({ ...content, version }).where(eq(schema.expenses.id, input.id));
+      if (mutationId) {
+        await tx.insert(schema.processedMutations).values({ mutationId, userId, createdAt: now });
+      }
       return;
     }
 
     const version = await bumpGroupVersion(tx, input.groupId);
     const row = {
       groupId: input.groupId,
-      keyEpoch: input.keyEpoch,
-      iv: input.iv,
-      ct: input.ct,
-      keyIv: input.keyIv,
-      keyCt: input.keyCt,
+      ...content,
       updatedBy: userId,
       updatedAt: now,
       version,
@@ -68,20 +99,15 @@ export async function applyExpenseUpsert(
       type: existing ? 'expense.updated' : 'expense.created',
       entityType: 'expense',
       entityId: input.id,
-      // The snapshot of this version, sealed by the author under the group key
-      // (design §11). Storing it plainly is what the whole exercise avoids;
-      // storing it sealed is what keeps "revert to this version" working, and
-      // the server can read neither this nor the expense it describes.
       id: input.snapshot?.activityId,
-      payload: input.snapshot
-        ? { keyEpoch: input.keyEpoch, iv: input.snapshot.iv, ct: input.snapshot.ct }
-        : { keyEpoch: input.keyEpoch },
+      payload,
     });
     if (mutationId) {
       await tx.insert(schema.processedMutations).values({ mutationId, userId, createdAt: now });
     }
   });
-  if (!failure) {
+  // Nothing to tell anybody about an entry that is still deleted.
+  if (!failure && !afterDelete) {
     // Generic on purpose: composing the description and amount would put the
     // very content this hides into a push payload (design §3.3). The id is not
     // content — it names the row the device should open to find out whether

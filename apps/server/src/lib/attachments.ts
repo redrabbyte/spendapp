@@ -3,7 +3,7 @@ import { and, count, eq, isNull } from 'drizzle-orm';
 import { config } from '../config.js';
 import { db, schema } from '../db/index.js';
 import type { ApplyResult } from './expenses.js';
-import { bumpGroupVersion, isMember, logActivity } from './groups.js';
+import { bumpGroupVersion, isMember, logActivity, recordBeforeDelete } from './groups.js';
 
 export const MAX_ATTACHMENTS_PER_EXPENSE = 10;
 
@@ -23,7 +23,10 @@ export async function applyAttachmentUpsert(
     .where(eq(schema.expenses.id, input.expenseId))
     .limit(1);
   const expense = expenseRows[0];
-  if (!expense || expense.groupId !== input.groupId || expense.deletedAt) {
+  // A photo for an expense somebody has since deleted is still kept — see
+  // below. Bringing a photo *back* onto a deleted expense is not: undelete the
+  // expense first.
+  if (!expense || expense.groupId !== input.groupId || (expense.deletedAt && opts.revive)) {
     return { ok: false, status: 400, reason: 'expense not found in this group' };
   }
 
@@ -53,6 +56,39 @@ export async function applyAttachmentUpsert(
       return;
     }
 
+    const added = async (at: { version: number; createdAt?: Date }) => {
+      await tx.insert(schema.attachments).values({
+        id: input.id,
+        expenseId: input.expenseId,
+        groupId: input.groupId,
+        keyEpoch: input.keyEpoch,
+        createdBy: userId,
+        createdAt: now,
+        version: at.version,
+      });
+      await logActivity(tx, {
+        groupId: input.groupId,
+        ...at,
+        actorId: userId,
+        type: 'attachment.added',
+        entityType: 'attachment',
+        entityId: input.id,
+        payload: { expenseId: input.expenseId },
+      });
+    };
+
+    if (!existing && expense.deletedAt) {
+      // Added offline to an expense that was deleted before it arrived. It goes
+      // into the history ahead of the delete, so the expense is still deleted
+      // and undeleting it brings the photo back with it — the bytes upload
+      // as usual, because the attachment itself is live.
+      await recordBeforeDelete(tx, input.groupId, 'expense', input.expenseId, added);
+      if (mutationId) {
+        await tx.insert(schema.processedMutations).values({ mutationId, userId, createdAt: now });
+      }
+      return;
+    }
+
     const version = await bumpGroupVersion(tx, input.groupId);
     if (existing?.deletedAt && opts.revive) {
       // The file was never removed on a soft delete, so clearing the tombstone
@@ -71,24 +107,7 @@ export async function applyAttachmentUpsert(
         payload: { expenseId: input.expenseId },
       });
     } else if (!existing) {
-      await tx.insert(schema.attachments).values({
-        id: input.id,
-        expenseId: input.expenseId,
-        groupId: input.groupId,
-        keyEpoch: input.keyEpoch,
-        createdBy: userId,
-        createdAt: now,
-        version,
-      });
-      await logActivity(tx, {
-        groupId: input.groupId,
-        version,
-        actorId: userId,
-        type: 'attachment.added',
-        entityType: 'attachment',
-        entityId: input.id,
-        payload: { expenseId: input.expenseId },
-      });
+      await added({ version });
     }
     if (mutationId) {
       await tx.insert(schema.processedMutations).values({ mutationId, userId, createdAt: now });
