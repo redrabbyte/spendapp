@@ -18,6 +18,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     logger: loggerOptions,
     trustProxy: config.trustedProxies,
     bodyLimit: 1_048_576,
+    // Default 0 also disables Node's 300 s limit, letting a trickled body hang forever; 150 s still fits a 5 MiB upload on slow mobile.
+    requestTimeout: 150_000,
   });
   /**
    * The last word on what an error looks like from outside.
